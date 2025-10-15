@@ -38,7 +38,8 @@ const unsigned int libmodbus_version_micro = LIBMODBUS_VERSION_MICRO;
 typedef enum {
     _STEP_FUNCTION,
     _STEP_META,
-    _STEP_DATA
+    _STEP_DATA,
+    _STEP_DATA_OBJECT
 } _step_t;
 
 const char *modbus_strerror(int errnum)
@@ -300,6 +301,7 @@ static uint8_t compute_meta_length_after_function(int function, msg_type_t msg_t
         case MODBUS_FC_MASK_WRITE_REGISTER:
             length = 6;
             break;
+        case MODBUS_FC_READ_DEVICE_IDENTIFICATION: // Get MEI Type
         default:
             length = 1;
         }
@@ -333,6 +335,10 @@ compute_data_length_after_meta(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
             function == MODBUS_FC_REPORT_SLAVE_ID ||
             function == MODBUS_FC_WRITE_AND_READ_REGISTERS) {
             length = msg[ctx->backend->header_length + 1];
+        } else if (function == MODBUS_FC_READ_DEVICE_IDENTIFICATION &&
+            msg[ctx->backend->header_length + 1] == MODBUS_SFC_READ_DEVICE_IDENTIFICATION) {
+            // Read Code (1), Conformity Level (1), More Follows (1), Next Object ID (1), Number of Objects (1)
+            return 5; // Return, no checksum yet
         } else {
             length = 0;
         }
@@ -364,6 +370,10 @@ int _modbus_receive_msg(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
     unsigned int length_to_read;
     int msg_length = 0;
     _step_t step;
+    unsigned int function = 0;
+    int num_objects = -1;
+    int cur_object = 0;
+    size_t pos = 0;
 #ifdef _WIN32
     int wsa_err;
 #endif
@@ -440,6 +450,12 @@ int _modbus_receive_msg(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
             return -1;
         }
 
+        if ((msg_length + length_to_read) > ctx->backend->max_adu_length) {
+            errno = EMBBADDATA;
+            _error_print(ctx, "too many data");
+            return -1;
+        }
+
         rc = ctx->backend->recv(ctx, msg + msg_length, length_to_read);
         if (rc == 0) {
             errno = ECONNRESET;
@@ -487,20 +503,50 @@ int _modbus_receive_msg(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
             switch (step) {
             case _STEP_FUNCTION:
                 /* Function code position */
+                function = msg[ctx->backend->header_length];
                 length_to_read = compute_meta_length_after_function(
-                    msg[ctx->backend->header_length], msg_type);
+                    function, msg_type);
                 if (length_to_read != 0) {
                     step = _STEP_META;
                     break;
                 } /* else switches straight to the next step */
             case _STEP_META:
                 length_to_read = compute_data_length_after_meta(ctx, msg, msg_type);
-                if ((msg_length + length_to_read) > ctx->backend->max_adu_length) {
-                    errno = EMBBADDATA;
-                    _error_print(ctx, "too many data");
-                    return -1;
-                }
                 step = _STEP_DATA;
+                break;
+            case _STEP_DATA:
+                if (function == MODBUS_FC_READ_DEVICE_IDENTIFICATION) {
+                    // first entry, read number of objects
+                    if (num_objects == -1) {
+                        num_objects = msg[ctx->backend->header_length + 6];
+                        if (num_objects <= 0) {
+                            length_to_read = 0;
+                            break;
+                        }
+                        length_to_read = 2; // read first object next
+                        pos = ctx->backend->header_length + 8; // first object size
+                        // Remain in this step after reading first object header
+                        break;
+                    }
+                    // Request the data object
+                    length_to_read = msg[pos];
+                    pos += length_to_read;
+                    step = _STEP_DATA_OBJECT;
+                }
+                break;
+            case _STEP_DATA_OBJECT:
+                if (function == MODBUS_FC_READ_DEVICE_IDENTIFICATION && cur_object < num_objects) {
+                    cur_object++;
+                    if (cur_object == num_objects) {
+                        // all done, read checksum
+                        length_to_read = ctx->backend->checksum_length;
+                        break;
+                    }
+                    // Request the next object header
+                    pos += 2;
+                    length_to_read = 2;
+                    step = _STEP_DATA;
+                }
                 break;
             default:
                 break;
@@ -1750,6 +1796,108 @@ int modbus_report_slave_id(modbus_t *ctx, int max_dest, uint8_t *dest)
     }
 
     return rc;
+}
+
+int modbus_read_device_identification(modbus_t *ctx,
+                                      int read_code,
+                                      int object_id,
+                                      modbus_device_identification_response_t *response)
+{
+    int rc;
+    uint8_t req[5] = {
+        ctx->slave,
+        MODBUS_FC_READ_DEVICE_IDENTIFICATION,
+        MODBUS_SFC_READ_DEVICE_IDENTIFICATION,
+        read_code,
+        object_id
+    };
+    size_t req_length = sizeof(req);
+    uint8_t rsp[MAX_MESSAGE_LENGTH];
+    size_t pos;
+    uint8_t oid, olen;
+    int i, k;
+
+    rc = modbus_send_raw_request(ctx, req, req_length);
+    if (rc < 0) {
+        return rc;
+    }
+
+    rc = modbus_receive_confirmation(ctx, rsp);
+    if (rc < 0) {
+        return rc;
+    }
+
+    // Parse header
+    pos = ctx->backend->header_length;
+    if (pos + 6 >= (size_t)rc ||
+        rsp[pos++] != MODBUS_FC_READ_DEVICE_IDENTIFICATION ||
+        rsp[pos++] != MODBUS_SFC_READ_DEVICE_IDENTIFICATION) {
+        errno = EMBBADDATA;
+        return -1;
+    }
+
+    pos++; // skip read code
+    response->conformity_level = rsp[pos++];
+    response->more_follows = rsp[pos++];
+    response->next_object_id = rsp[pos++];
+    response->num_objects = rsp[pos++];
+
+    response->objects = calloc(response->num_objects, sizeof(modbus_device_identification_object_t));
+    if (!response->objects) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    for (i = 0; i < response->num_objects; i++) {
+        if (pos + 2 > (size_t)rc) {
+            errno = EMBBADDATA;
+            break;
+        }
+
+        oid = rsp[pos++];
+        olen = rsp[pos++];
+
+        if (pos + olen > (size_t)rc) {
+            errno = EMBBADDATA;
+            break;
+        }
+
+        response->objects[i].object_id = oid;
+        response->objects[i].object_length = olen;
+        response->objects[i].object_value = calloc(olen + 1, 1);
+        if (!response->objects[i].object_value) {
+            errno = ENOMEM;
+            break;
+        }
+
+        memcpy(response->objects[i].object_value, &rsp[pos], olen);
+        response->objects[i].object_value[olen] = '\0';
+        pos += olen;
+    }
+
+    // If loop exited early due to error, clean up
+    if (i < response->num_objects) {
+        for (k = 0; k <= i; k++) {
+            free(response->objects[k].object_value);
+        }
+        free(response->objects);
+        response->objects = NULL;
+        return -1;
+    }
+
+    return response->num_objects;
+}
+
+void free_modbus_device_identification_response(
+    modbus_device_identification_response_t *resp)
+{
+    if (resp->objects) {
+        for (int i = 0; i < resp->num_objects; ++i) {
+            free(resp->objects[i].object_value);
+        }
+        free(resp->objects);
+        resp->objects = NULL;
+    }
 }
 
 void _modbus_init_common(modbus_t *ctx)

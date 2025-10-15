@@ -60,18 +60,22 @@ MODBUS_BEGIN_DECLS
 #endif
 
 /* Modbus function codes */
-#define MODBUS_FC_READ_COILS               0x01
-#define MODBUS_FC_READ_DISCRETE_INPUTS     0x02
-#define MODBUS_FC_READ_HOLDING_REGISTERS   0x03
-#define MODBUS_FC_READ_INPUT_REGISTERS     0x04
-#define MODBUS_FC_WRITE_SINGLE_COIL        0x05
-#define MODBUS_FC_WRITE_SINGLE_REGISTER    0x06
-#define MODBUS_FC_READ_EXCEPTION_STATUS    0x07
-#define MODBUS_FC_WRITE_MULTIPLE_COILS     0x0F
-#define MODBUS_FC_WRITE_MULTIPLE_REGISTERS 0x10
-#define MODBUS_FC_REPORT_SLAVE_ID          0x11
-#define MODBUS_FC_MASK_WRITE_REGISTER      0x16
-#define MODBUS_FC_WRITE_AND_READ_REGISTERS 0x17
+#define MODBUS_FC_READ_COILS                 0x01
+#define MODBUS_FC_READ_DISCRETE_INPUTS       0x02
+#define MODBUS_FC_READ_HOLDING_REGISTERS     0x03
+#define MODBUS_FC_READ_INPUT_REGISTERS       0x04
+#define MODBUS_FC_WRITE_SINGLE_COIL          0x05
+#define MODBUS_FC_WRITE_SINGLE_REGISTER      0x06
+#define MODBUS_FC_READ_EXCEPTION_STATUS      0x07
+#define MODBUS_FC_WRITE_MULTIPLE_COILS       0x0F
+#define MODBUS_FC_WRITE_MULTIPLE_REGISTERS   0x10
+#define MODBUS_FC_REPORT_SLAVE_ID            0x11
+#define MODBUS_FC_MASK_WRITE_REGISTER        0x16
+#define MODBUS_FC_WRITE_AND_READ_REGISTERS   0x17
+#define MODBUS_FC_READ_DEVICE_IDENTIFICATION 0x2B
+
+/* Modbus sub-function codes */
+#define MODBUS_SFC_READ_DEVICE_IDENTIFICATION 0x0E
 
 #define MODBUS_BROADCAST_ADDRESS 0
 
@@ -188,6 +192,20 @@ typedef enum {
     MODBUS_QUIRK_ALL = 0xFF
 } modbus_quirks;
 
+typedef struct {
+    int object_id;
+    int object_length;
+    char *object_value;
+} modbus_device_identification_object_t;
+
+typedef struct {
+    int conformity_level;
+    int more_follows;
+    int next_object_id;
+    int num_objects;
+    modbus_device_identification_object_t *objects;
+} modbus_device_identification_response_t;
+
 MODBUS_API int modbus_set_slave(modbus_t *ctx, int slave);
 MODBUS_API int modbus_get_slave(modbus_t *ctx);
 MODBUS_API int modbus_set_error_recovery(modbus_t *ctx,
@@ -241,6 +259,12 @@ MODBUS_API int modbus_write_and_read_registers(modbus_t *ctx,
                                                int read_nb,
                                                uint16_t *dest);
 MODBUS_API int modbus_report_slave_id(modbus_t *ctx, int max_dest, uint8_t *dest);
+
+MODBUS_API int modbus_read_device_identification(modbus_t *ctx,
+                                                 int read_code,
+                                                 int object_id,
+                                                 modbus_device_identification_response_t *response);
+MODBUS_API void free_modbus_device_identification_response(modbus_device_identification_response_t *resp);
 
 MODBUS_API modbus_mapping_t *
 modbus_mapping_new_start_address(unsigned int start_bits,
